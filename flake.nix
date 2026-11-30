@@ -28,10 +28,18 @@
 
       moduleSet = {
         activation = ./modules/activation.nix;
+        admin = ./modules/admin.nix;
         assertions = ./modules/assertions.nix;
         base = ./modules/base.nix;
         checks = ./modules/checks.nix;
         defaults = ./modules/defaults.nix;
+        startup = ./modules/startup.nix;
+        refresh = ./modules/refresh.nix;
+        privacy = ./modules/privacy.nix;
+        keyboard = ./modules/keyboard.nix;
+        features = ./modules/features.nix;
+        developer = ./modules/developer.nix;
+        defaults-shell = ./modules/defaults-shell.nix;
         environment = ./modules/environment.nix;
         registry = ./modules/registry.nix;
         services = ./modules/services.nix;

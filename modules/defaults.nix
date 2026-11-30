@@ -147,13 +147,32 @@ let
                 value = toString v.mouseSensitivity;
               };
             }
-            ++ lib.optional (v.mouseAcceleration != null) {
-              name = "MouseSpeed";
-              value = {
-                type = "string";
-                value = if v.mouseAcceleration then "1" else "0";
-              };
-            };
+            # "Enhance pointer precision" is the triple MouseSpeed/MouseThreshold1/2
+            # = 1/6/10 (on) or 0/0/0 (off); writing only MouseSpeed is not enough.
+            ++ lib.optionals (v.mouseAcceleration != null) (
+              lib.mapAttrsToList
+                (name: value: {
+                  inherit name;
+                  value = {
+                    type = "string";
+                    value = toString value;
+                  };
+                })
+                (
+                  if v.mouseAcceleration then
+                    {
+                      MouseSpeed = 1;
+                      MouseThreshold1 = 6;
+                      MouseThreshold2 = 10;
+                    }
+                  else
+                    {
+                      MouseSpeed = 0;
+                      MouseThreshold1 = 0;
+                      MouseThreshold2 = 0;
+                    }
+                )
+            );
         in
         lib.optional (keyboardVals != [ ]) {
           path = "HKCU\\Control Panel\\Keyboard";
@@ -283,10 +302,48 @@ in
       mouseAcceleration = mkOption {
         type = types.nullOr types.bool;
         default = null;
-        description = "Enable mouse acceleration (enhance pointer precision).";
+        description = "Enable mouse acceleration (enhance pointer precision). Applied live.";
       };
     };
   };
 
   config.system.registry = mkIf (registryEntries != [ ]) (mkRegistry registryEntries);
+
+  # Control Panel\{Keyboard,Mouse} values are only read at sign-in; apply them
+  # live with SystemParametersInfo (SPIF_UPDATEINIFILE | SPIF_SENDCHANGE).
+  config.system.refresh.powershell =
+    let
+      v = cfg.input;
+      calls =
+        lib.optional (
+          v.keyboardRepeatRate != null
+        ) "[void][NwSpi]::SystemParametersInfo(0x000B, ${toString v.keyboardRepeatRate}, [IntPtr]::Zero, 3)"
+        ++
+          lib.optional (v.keyboardRepeatDelay != null)
+            "[void][NwSpi]::SystemParametersInfo(0x0017, ${toString v.keyboardRepeatDelay}, [IntPtr]::Zero, 3)"
+        ++ lib.optional (
+          v.mouseSensitivity != null
+        ) "[void][NwSpi]::SystemParametersInfo(0x0071, 0, [IntPtr]${toString v.mouseSensitivity}, 3)"
+        ++ lib.optional (v.mouseAcceleration != null) (
+          let
+            triple = if v.mouseAcceleration then "6, 10, 1" else "0, 0, 0";
+          in
+          "[void][NwSpi]::SystemParametersInfo(0x0004, 0, [int[]]@(${triple}), 3)"
+        );
+    in
+    mkIf (calls != [ ]) ''
+      if (-not ([System.Management.Automation.PSTypeName]'NwSpi').Type) {
+        Add-Type -TypeDefinition @"
+      using System;
+      using System.Runtime.InteropServices;
+      public static class NwSpi {
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SystemParametersInfo(uint action, uint param, IntPtr pv, uint winIni);
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SystemParametersInfo(uint action, uint param, int[] pv, uint winIni);
+      }
+      "@
+      }
+      ${lib.concatStringsSep "\n" calls}
+    '';
 }

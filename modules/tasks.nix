@@ -10,69 +10,77 @@ let
   esc = deploy.escapePowerShell;
   tasksCfg = config.windows.tasks;
   hasTasks = tasksCfg != { };
+  # All managed tasks live in this Task Scheduler folder so that tasks removed
+  # from the configuration can be unregistered without touching anything else.
+  taskPath = "\\nix-windows\\";
+
+  psList = xs: "@(" + lib.concatMapStringsSep ", " (x: "'${esc x}'") xs + ")";
 
   scheduleToTrigger =
     name: sched:
     if sched.type == "daily" then
-      "$trigger_${esc name} = New-ScheduledTaskTrigger -Daily -At '${esc sched.at}'"
+      "New-ScheduledTaskTrigger -Daily -At '${esc (toString sched.at)}'"
     else if sched.type == "weekly" then
-      "$trigger_${esc name} = New-ScheduledTaskTrigger -Weekly -DaysOfWeek ${lib.concatStringsSep "," (map esc sched.daysOfWeek)} -At '${esc sched.at}'"
+      "New-ScheduledTaskTrigger -Weekly -DaysOfWeek ${psList sched.daysOfWeek} -At '${esc (toString sched.at)}'"
     else if sched.type == "logon" then
-      "$trigger_${esc name} = New-ScheduledTaskTrigger -AtLogOn"
+      "New-ScheduledTaskTrigger -AtLogOn -User \"$env:USERDOMAIN\$env:USERNAME\""
     else if sched.type == "interval" then
-      "$trigger_${esc name} = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes ${toString sched.intervalMinutes})"
+      "New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes ${toString sched.intervalMinutes})"
     else
       builtins.throw "windows.tasks.${name}: unknown schedule type '${sched.type}'";
 
+  # Each task runs in its own script block so the task name never becomes part
+  # of a PowerShell variable name (names may contain spaces, dashes, dots...).
+  # Register-ScheduledTask -Force replaces an existing task in place, which keeps
+  # this idempotent without Set-ScheduledTask (which has no -RunLevel parameter).
   mkTaskCommand =
     name: task:
     let
       escapedName = esc name;
       argsStr = lib.optionalString (task.arguments != null) " -Argument '${esc task.arguments}'";
-      trigger = scheduleToTrigger name task.schedule;
-      runAsStr =
+      workDirStr = lib.optionalString (
+        task.workingDirectory != null
+      ) " -WorkingDirectory '${esc task.workingDirectory}'";
+      principal =
         if task.runAs == "SYSTEM" then
-          " -User 'SYSTEM' -RunLevel Highest"
+          "New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest"
         else
-          " -RunLevel ${if task.elevated then "Highest" else "Limited"}";
-      descStr = lib.optionalString (task.description != null) ''
-        $settings_${escapedName} = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-      '';
+          "New-ScheduledTaskPrincipal -UserId \"$env:USERDOMAIN\$env:USERNAME\" -LogonType Interactive -RunLevel ${
+            if task.elevated then "Highest" else "Limited"
+          }";
+      descStr = lib.optionalString (task.description != null) " -Description '${esc task.description}'";
     in
     ''
       # Task: ${name}
-      ${lib.optionalString (task.description != null) "# ${task.description}"}
-      ${trigger}
-      $action_${escapedName} = New-ScheduledTaskAction -Execute '${esc task.executable}'${argsStr}
-      ${descStr}
-      $existing_${escapedName} = Get-ScheduledTask -TaskName '${escapedName}' -ErrorAction SilentlyContinue
-      if ($existing_${escapedName}) {
-        Set-ScheduledTask -TaskName '${escapedName}' -Trigger $trigger_${escapedName} -Action $action_${escapedName}${runAsStr} | Out-Null
+      & {
+        $trigger = ${scheduleToTrigger name task.schedule}
+        $action = New-ScheduledTaskAction -Execute '${esc task.executable}'${argsStr}${workDirStr}
+        $principal = ${principal}
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+        $existed = [bool](Get-ScheduledTask -TaskName '${escapedName}' -TaskPath $taskPath -ErrorAction SilentlyContinue)
+        Register-ScheduledTask -TaskName '${escapedName}' -TaskPath $taskPath -Trigger $trigger -Action $action -Principal $principal -Settings $settings${descStr} -Force | Out-Null
         ${
           if task.enabled then
-            "Enable-ScheduledTask -TaskName '${escapedName}' | Out-Null"
+            "Enable-ScheduledTask -TaskName '${escapedName}' -TaskPath $taskPath | Out-Null"
           else
-            "Disable-ScheduledTask -TaskName '${escapedName}' | Out-Null"
+            "Disable-ScheduledTask -TaskName '${escapedName}' -TaskPath $taskPath | Out-Null"
         }
-        Write-Host "  Updated task: ${name}"
-      } else {
-        Register-ScheduledTask -TaskName '${escapedName}' -Trigger $trigger_${escapedName} -Action $action_${escapedName}${runAsStr} -Force | Out-Null
-        ${lib.optionalString (
-          !task.enabled
-        ) "Disable-ScheduledTask -TaskName '${escapedName}' | Out-Null"}
-        Write-Host "  Registered task: ${name}"
+        if ($existed) { Write-Host "  Updated task: ${esc name}" } else { Write-Host "  Registered task: ${esc name}" }
       }
     '';
 
-  script =
-    let
-      header = ''
-        # Generated by nix-windows — run from elevated PowerShell
-        #Requires -RunAsAdministrator
-      '';
-      body = lib.concatStringsSep "\n" (lib.mapAttrsToList mkTaskCommand tasksCfg);
-    in
-    header + body;
+  declaredNames = psList (lib.attrNames tasksCfg);
+
+  script = ''
+    $taskPath = '${esc taskPath}'
+    ${lib.concatStringsSep "\n" (lib.mapAttrsToList mkTaskCommand tasksCfg)}
+    # Remove tasks in the managed folder that are no longer declared
+    $declared = ${declaredNames}
+    Get-ScheduledTask -TaskPath $taskPath -ErrorAction SilentlyContinue | Where-Object { $declared -notcontains $_.TaskName } | ForEach-Object {
+      Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $taskPath -Confirm:$false
+      Write-Host "  Removed stale task: $($_.TaskName)"
+    }
+  '';
 
   scheduleSubmodule = lib.types.submodule {
     options = {
@@ -129,6 +137,13 @@ in
             description = "Command-line arguments for the executable.";
           };
 
+          workingDirectory = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            example = "C:\\Tools";
+            description = "Working directory for the executable.";
+          };
+
           schedule = lib.mkOption {
             type = scheduleSubmodule;
             description = "When to run the task.";
@@ -170,9 +185,29 @@ in
     '';
   };
 
-  config.windows.file = lib.mkIf hasTasks {
-    "%USERPROFILE%/.config/nix-windows/admin-tasks.ps1" = {
-      source = builtins.toFile "admin-tasks.ps1" script;
-    };
+  config.assertions = lib.concatLists (
+    lib.mapAttrsToList (name: task: [
+      {
+        assertion =
+          !(builtins.elem task.schedule.type [
+            "daily"
+            "weekly"
+          ])
+          || task.schedule.at != null;
+        message = "windows.tasks.${name}: schedule.at is required for ${task.schedule.type} triggers";
+      }
+      {
+        assertion = task.schedule.type != "weekly" || task.schedule.daysOfWeek != [ ];
+        message = "windows.tasks.${name}: schedule.daysOfWeek is required for weekly triggers";
+      }
+      {
+        assertion = task.schedule.type != "interval" || task.schedule.intervalMinutes != null;
+        message = "windows.tasks.${name}: schedule.intervalMinutes is required for interval triggers";
+      }
+    ]) tasksCfg
+  );
+
+  config.windows.adminScripts = lib.mkIf hasTasks {
+    tasks = script;
   };
 }

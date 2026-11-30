@@ -47,6 +47,32 @@ let
       touch $out
     '';
 
+  # Build a test that passes only if evaluating the configuration fails
+  # (e.g. an assertion or a type error).
+  mkEvalFailTest =
+    name: config:
+    let
+      attempt =
+        builtins.tryEval
+          (mkNixWindows {
+            inherit pkgs;
+            modules = builtinModules ++ [
+              {
+                system.stateVersion = 1;
+                windows.username = "testuser";
+              }
+              config
+            ];
+          }).drvPath;
+    in
+    if attempt.success then
+      builtins.throw "FAIL: ${name}: configuration was expected to be rejected"
+    else
+      pkgs.runCommand "nw-test-${name}" { } ''
+        echo "PASS: ${name} (rejected as expected)"
+        touch $out
+      '';
+
   # Helper: check that a string contains a substring
   assertContains = script: needle: {
     ok = lib.hasInfix needle script;
@@ -63,18 +89,11 @@ let
   indexOf =
     needle: s:
     let
-      len = builtins.stringLength needle;
-      sLen = builtins.stringLength s;
-      check =
-        i:
-        if i > sLen - len then
-          -1
-        else if builtins.substring i len s == needle then
-          i
-        else
-          check (i + 1);
+      # Split instead of scanning char by char: recursion depth grew with the
+      # script length and overflowed the evaluator's call stack.
+      parts = lib.splitString needle s;
     in
-    check 0;
+    if builtins.length parts < 2 then -1 else builtins.stringLength (builtins.head parts);
 in
 {
   inherit mkTest assertContains assertNotContains;
@@ -208,6 +227,316 @@ in
         ];
     };
 
+    registry-delete = mkTest {
+      name = "registry-delete";
+      config = {
+        system.registry.HKCU.Software.Vendor = {
+          App.Gone = null;
+          Obsolete = {
+            _delete = true;
+          };
+          WithDefault."" = "x";
+        };
+      };
+      assertions =
+        { script, ... }:
+        [
+          (assertContains script "Remove-ItemProperty -LiteralPath 'Registry::HKCU\\Software\\Vendor\\App' -Name 'Gone'")
+          (assertContains script "Remove-Item -LiteralPath 'Registry::HKCU\\Software\\Vendor\\Obsolete' -Recurse")
+          (assertContains script "-Name '(default)'")
+          (assertContains script "nwRegFailed")
+        ];
+    };
+
+    registry-shallow-delete-refused = mkEvalFailTest "registry-shallow-delete-refused" {
+      system.registry.HKCU.Software = {
+        _delete = true;
+      };
+    };
+
+    admin-scripts = mkTest {
+      name = "admin-scripts";
+      config = {
+        system.services.Spooler.startupType = "Manual";
+        windows.optionalFeatures.SMB1Protocol = false;
+        windows.capabilities."OpenSSH.Server~~~~0.0.1.0" = true;
+      };
+      assertions =
+        {
+          script,
+          cfg,
+          result,
+          ...
+        }:
+        let
+          file = n: cfg.windows.file."%USERPROFILE%/.config/nix-windows/admin-${n}.ps1" or null;
+          read = n: if file n == null then "" else builtins.readFile (file n).source;
+        in
+        [
+          {
+            ok = file "services" != null && file "features" != null;
+            msg = "services and features should produce admin scripts";
+          }
+          (assertContains (read "services") "#Requires -RunAsAdministrator")
+          (assertContains (read "features") "Disable-WindowsOptionalFeature -Online -FeatureName 'SMB1Protocol'")
+          (assertContains (read "features") "Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0'")
+          (assertContains script "[admin] Checking 2 admin script(s)")
+          (assertContains script "-Verb RunAs")
+          (assertContains (result.drvAttrs.text or "") "--elevate) NW_ELEVATE=1")
+        ];
+    };
+
+    tasks-safe-names = mkTest {
+      name = "tasks-safe-names";
+      config = {
+        windows.tasks."Nightly backup-job" = {
+          executable = "C:\\backup.exe";
+          schedule = {
+            type = "daily";
+            at = "02:00AM";
+          };
+        };
+      };
+      assertions =
+        { cfg, ... }:
+        let
+          s = builtins.readFile cfg.windows.file."%USERPROFILE%/.config/nix-windows/admin-tasks.ps1".source;
+        in
+        [
+          (assertNotContains s "$trigger_")
+          (assertNotContains s "Set-ScheduledTask")
+          (assertContains s "-TaskName 'Nightly backup-job' -TaskPath $taskPath")
+          (assertContains s "New-ScheduledTaskPrincipal")
+          (assertContains s "Unregister-ScheduledTask")
+        ];
+    };
+
+    tasks-missing-time-refused = mkEvalFailTest "tasks-missing-time-refused" {
+      windows.tasks.t = {
+        executable = "x.exe";
+        schedule.type = "daily";
+      };
+    };
+
+    winget-cleanup-safe = mkTest {
+      name = "winget-cleanup-safe";
+      config = {
+        programs.winget = {
+          enable = true;
+          autoApply = true;
+          onActivation.cleanup = true;
+          packages = [ { id = "Git.Git"; } ];
+        };
+      };
+      assertions =
+        { script, ... }:
+        [
+          (assertContains script "winget export")
+          (assertNotContains script "winget list --accept-source-agreements")
+          (assertContains script "--exact")
+        ];
+    };
+
+    stale-cleanup-state = mkTest {
+      name = "stale-cleanup-state";
+      config = {
+        environment.variables.FOO = "bar";
+        system.registry.HKCU.Software.Vendor.X = 1;
+      };
+      assertions =
+        { script, ... }:
+        [
+          (assertContains script "$NW_STATE_DIR/env-variables")
+          (assertContains script "$NW_STATE_DIR/env-path")
+          (assertContains script "$NW_STATE_DIR/registry-hkcu")
+          (assertContains script "$NW_STATE_DIR/fonts")
+          (assertContains script "removed stale variable")
+        ];
+    };
+
+    defaults-shell = mkTest {
+      name = "defaults-shell";
+      config = {
+        system.defaults = {
+          taskbar = {
+            showSeconds = true;
+            combineButtons = "never";
+          };
+          explorer = {
+            classicContextMenu = true;
+            navigationPane.home = false;
+            navigationPane.gallery = true;
+          };
+          multitasking.shakeToMinimize = false;
+          restartExplorer = "ifNeeded";
+        };
+      };
+      assertions =
+        { script, cfg, ... }:
+        let
+          adv = cfg.system.registry.HKCU.Software.Microsoft.Windows.CurrentVersion.Explorer.Advanced;
+          clsid = cfg.system.registry.HKCU.Software.Classes.CLSID;
+        in
+        [
+          {
+            ok = adv.ShowSecondsInSystemClock == 1 && adv.TaskbarGlomLevel == 2 && adv.DisallowShaking == 1;
+            msg = "taskbar/multitasking values should map to registry";
+          }
+          {
+            ok = clsid."{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}".InprocServer32."" == "";
+            msg = "classicContextMenu should create InprocServer32 with an empty default value";
+          }
+          {
+            ok =
+              clsid."{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"."System.IsPinnedToNameSpaceTree" == 0
+              && clsid."{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}"."System.IsPinnedToNameSpaceTree" == null;
+            msg = "navigation pane: hide writes 0, show deletes the override";
+          }
+          (assertContains script "Stop-Process -Name explorer")
+        ];
+    };
+
+    classic-context-menu-off = mkTest {
+      name = "classic-context-menu-off";
+      config.system.defaults.explorer.classicContextMenu = false;
+      assertions =
+        { script, ... }:
+        [
+          (assertContains script "Remove-Item -LiteralPath 'Registry::HKCU\\Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}' -Recurse")
+          (assertContains script "restartExplorer")
+        ];
+    };
+
+    input-live-apply = mkTest {
+      name = "input-live-apply";
+      config.system.defaults.input = {
+        keyboardRepeatRate = 31;
+        mouseAcceleration = false;
+      };
+      assertions =
+        { script, cfg, ... }:
+        [
+          (assertContains script "SystemParametersInfo(0x000B, 31")
+          (assertContains script "SystemParametersInfo(0x0004, 0, [int[]]@(0, 0, 0)")
+          {
+            ok = cfg.system.registry.HKCU."Control Panel".Mouse.MouseThreshold1.value == "0";
+            msg = "mouseAcceleration should write MouseThreshold1/2";
+          }
+        ];
+    };
+
+    privacy-developer = mkTest {
+      name = "privacy-developer";
+      config = {
+        system.defaults.privacy = {
+          suggestions = false;
+          appPermissions.location = "deny";
+        };
+        system.developer = {
+          longPaths = true;
+          sudo = "inline";
+          defaultTerminal = "windowsTerminal";
+        };
+      };
+      assertions =
+        { script, cfg, ... }:
+        let
+          cdm = cfg.system.registry.HKCU.Software.Microsoft.Windows.CurrentVersion.ContentDeliveryManager;
+          admin =
+            builtins.readFile
+              cfg.windows.file."%USERPROFILE%/.config/nix-windows/admin-registry.ps1".source;
+        in
+        [
+          {
+            ok = cdm.SystemPaneSuggestionsEnabled == 0 && cdm."SubscribedContent-338393Enabled" == 0;
+            msg = "privacy.suggestions should write all suggestion values";
+          }
+          (assertContains admin "LongPathsEnabled")
+          (assertContains admin "'Enabled' -Value 3")
+          (assertContains script "DelegationTerminal")
+          (assertContains script "ConsentStore\\location")
+          (assertContains script "after a reboot")
+        ];
+    };
+
+    keyboard-remap = mkTest {
+      name = "keyboard-remap";
+      config.system.keyboard.remap.CapsLock = "LeftCtrl";
+      assertions =
+        { cfg, ... }:
+        [
+          {
+            ok =
+              cfg.system.registry.HKLM.SYSTEM.CurrentControlSet.Control."Keyboard Layout"."Scancode Map".value
+              == [
+                0
+                0
+                0
+                0
+                0
+                0
+                0
+                0
+                2
+                0
+                0
+                0
+                29
+                0
+                58
+                0
+                0
+                0
+                0
+                0
+              ];
+            msg = "CapsLock -> LeftCtrl should encode to 00x8 02000000 1D003A00 00000000";
+          }
+        ];
+    };
+
+    startup-apps = mkTest {
+      name = "startup-apps";
+      config.windows.startup = {
+        Flow.command = ''"%LOCALAPPDATA%\FlowLauncher\Flow.Launcher.exe"'';
+        Teams.enable = false;
+        Teams.command = "teams.exe";
+      };
+      assertions =
+        { cfg, script, ... }:
+        let
+          cv = cfg.system.registry.HKCU.Software.Microsoft.Windows.CurrentVersion;
+        in
+        [
+          {
+            ok = cv.Run.Flow.type == "expandString" && cv.Run.Teams.type == "string";
+            msg = "Run values with %VARS% should be REG_EXPAND_SZ";
+          }
+          {
+            ok =
+              builtins.head cv.Explorer.StartupApproved.Run.Flow.value == 2
+              && builtins.head cv.Explorer.StartupApproved.Run.Teams.value == 3;
+            msg = "StartupApproved should be 02 (enabled) / 03 (disabled)";
+          }
+          (assertContains script "([byte[]]@(2,0,0,0,0,0,0,0,0,0,0,0))")
+        ];
+    };
+
+    wsl-notices = mkTest {
+      name = "wsl-notices";
+      config.programs.wsl = {
+        enable = true;
+        settings.memory = "8GB";
+        conf.boot.systemd = true;
+      };
+      assertions =
+        { script, ... }:
+        [
+          (assertContains script "wsl --shutdown")
+          (assertContains script "/etc/wsl.conf differs")
+        ];
+    };
+
     defaults-explorer = mkTest {
       name = "defaults-explorer";
       config = {
@@ -317,6 +646,40 @@ in
           {
             ok = cfg.windows.file ? "%USERPROFILE%/.gitconfig";
             msg = "git module should create a .gitconfig file entry";
+          }
+        ];
+    };
+
+    # Regression: the empty writeBoundary marker used to be filtered out before
+    # sorting, so "checks" could run after writes once an entry named "admin"
+    # (alphabetically earlier) existed.
+    checks-before-writes = mkTest {
+      name = "checks-before-writes";
+      config = {
+        system.preActivation = "echo PRE_HOOK_MARKER";
+        system.services.Spooler.startupType = "Manual";
+        windows.file."%USERPROFILE%/x.txt".text = "x";
+      };
+      assertions =
+        { script, ... }:
+        let
+          checksIdx = indexOf "[checks]" script;
+          preIdx = indexOf "PRE_HOOK_MARKER" script;
+          filesIdx = indexOf "[files]" script;
+          adminIdx = indexOf "[admin]" script;
+        in
+        [
+          {
+            ok = checksIdx >= 0 && checksIdx < filesIdx && checksIdx < adminIdx;
+            msg = "checks must run before files and admin";
+          }
+          {
+            ok = preIdx >= 0 && preIdx < filesIdx;
+            msg = "preActivation must run before files";
+          }
+          {
+            ok = filesIdx < adminIdx;
+            msg = "admin must run after files are deployed";
           }
         ];
     };

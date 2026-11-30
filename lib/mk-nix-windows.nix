@@ -34,9 +34,13 @@ let
   # DAG-based activation script assembly
   scripts = checkedCfg.system.activationScripts;
 
-  nonEmpty = lib.filterAttrs (_: v: v.data != "") scripts;
-  sorted = dagLib.topoSort nonEmpty;
-  activationScript = lib.concatMapStringsSep "\n" (e: e.data) sorted.result;
+  # Sort the full DAG first and drop empty entries afterwards: empty marker
+  # entries such as writeBoundary carry the ordering (checks before writes),
+  # and filtering them out first silently loses those constraints.
+  sorted = dagLib.topoSort scripts;
+  activationScript = lib.concatMapStringsSep "\n" (e: e.data) (
+    builtins.filter (e: e.data != "") sorted.result
+  );
 
   # Version info for tracking
   revisionStr =
@@ -52,15 +56,18 @@ let
     # Parse flags
     DRY_RUN=0
     LIST_GENERATIONS=0
+    NW_ELEVATE=0
     for arg in "$@"; do
       case "$arg" in
         --dry-run) DRY_RUN=1 ;;
+        --elevate) NW_ELEVATE=1 ;;
         --list-generations) LIST_GENERATIONS=1 ;;
         --help|-h)
-          echo "Usage: activate-nix-windows [--dry-run] [--list-generations]"
+          echo "Usage: activate-nix-windows [--dry-run] [--elevate] [--list-generations]"
           echo ""
           echo "Options:"
           echo "  --dry-run           Show what would be done without making changes"
+          echo "  --elevate           Run changed admin scripts through a UAC prompt"
           echo "  --list-generations  List previous activation generations"
           echo "  --help              Show this help message"
           exit 0
@@ -68,7 +75,7 @@ let
         *) echo "Unknown option: $arg (use --help for usage)"; exit 1 ;;
       esac
     done
-    export DRY_RUN
+    export DRY_RUN NW_ELEVATE
 
     if [ "$DRY_RUN" = "1" ]; then
       echo "[dry-run] No changes will be made"
@@ -170,6 +177,14 @@ let
     NW_STATS_FONTS_INSTALLED=0
     NW_STATS_FONTS_UNCHANGED=0
     NW_STATS_FONTS_FAILED=0
+    NW_STATS_FONTS_REMOVED=0
+    NW_ADMIN_PENDING=0
+
+    # Per-feature state (managed registry values, env vars, fonts, admin script runs)
+    NW_STATE_DIR="$WIN_USERPROFILE/.config/nix-windows/state"
+    if [ "$DRY_RUN" != "1" ]; then
+      mkdir -p "$NW_STATE_DIR"
+    fi
 
     # Initialize manifest tracking for stale file cleanup
     ${deploy.mkStaleFileCleanupScript}
@@ -243,7 +258,10 @@ let
       echo ""
       echo "=== Activation summary ==="
       echo "  Files: $NW_STATS_FILES_DEPLOYED deployed, $NW_STATS_FILES_UNCHANGED unchanged, $NW_STATS_FILES_REMOVED removed"
-      echo "  Fonts: $NW_STATS_FONTS_INSTALLED installed, $NW_STATS_FONTS_UNCHANGED unchanged, $NW_STATS_FONTS_FAILED failed"
+      echo "  Fonts: $NW_STATS_FONTS_INSTALLED installed, $NW_STATS_FONTS_UNCHANGED unchanged, $NW_STATS_FONTS_FAILED failed, $NW_STATS_FONTS_REMOVED removed"
+      if [ "$NW_ADMIN_PENDING" -gt 0 ]; then
+        echo "  Admin scripts: $NW_ADMIN_PENDING pending (re-run with --elevate)"
+      fi
       echo "  Generation: $NW_GEN_NEXT"
     fi
 
