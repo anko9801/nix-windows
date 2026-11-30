@@ -169,6 +169,7 @@ let
     NW_STATS_FILES_REMOVED=0
     NW_STATS_FONTS_INSTALLED=0
     NW_STATS_FONTS_UNCHANGED=0
+    NW_STATS_FONTS_FAILED=0
 
     # Initialize manifest tracking for stale file cleanup
     ${deploy.mkStaleFileCleanupScript}
@@ -238,7 +239,7 @@ let
       echo ""
       echo "=== Activation summary ==="
       echo "  Files: $NW_STATS_FILES_DEPLOYED deployed, $NW_STATS_FILES_UNCHANGED unchanged, $NW_STATS_FILES_REMOVED removed"
-      echo "  Fonts: $NW_STATS_FONTS_INSTALLED installed, $NW_STATS_FONTS_UNCHANGED unchanged"
+      echo "  Fonts: $NW_STATS_FONTS_INSTALLED installed, $NW_STATS_FONTS_UNCHANGED unchanged, $NW_STATS_FONTS_FAILED failed"
       echo "  Generation: $NW_GEN_NEXT"
     fi
 

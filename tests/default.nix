@@ -121,6 +121,72 @@ in
         ];
     };
 
+    # HKCU\Software\Policies is not writable by standard users: route to the admin script
+    registry-hkcu-policies = mkTest {
+      name = "registry-hkcu-policies";
+      config = {
+        system.registry.HKCU.Software = {
+          Policies.Microsoft.Windows.Explorer.DisableSearchBoxSuggestions = 1;
+          PolicyLikeApp.Setting = 2;
+        };
+      };
+      assertions =
+        { script, cfg, ... }:
+        let
+          adminFile = cfg.windows.file."%USERPROFILE%/.config/nix-windows/admin-registry.ps1" or null;
+          adminScript = if adminFile == null then "" else builtins.readFile adminFile.source;
+        in
+        [
+          (assertNotContains script "DisableSearchBoxSuggestions")
+          (assertContains script "PolicyLikeApp")
+          (assertContains script "need elevation")
+          {
+            ok = adminFile != null;
+            msg = "HKCU\\Software\\Policies entries should generate admin-registry.ps1";
+          }
+          {
+            ok = lib.hasInfix "DisableSearchBoxSuggestions" adminScript;
+            msg = "admin-registry.ps1 should contain the Policies entry";
+          }
+          {
+            ok = !(lib.hasInfix "PolicyLikeApp" adminScript);
+            msg = "admin-registry.ps1 should not contain non-Policies HKCU entries";
+          }
+        ];
+    };
+
+    registry-only-elevated = mkTest {
+      name = "registry-only-elevated";
+      config = {
+        system.registry.HKLM.SOFTWARE.TestApp.Setting = 1;
+      };
+      assertions =
+        { script, ... }:
+        [
+          (assertNotContains script "HKCU key(s)")
+          (assertContains script "need elevation")
+        ];
+    };
+
+    fonts-failure-reporting = mkTest {
+      name = "fonts-failure-reporting";
+      config = {
+        windows.fonts = [
+          (pkgs.runCommand "test-font" { } ''
+            mkdir -p $out/share/fonts/truetype
+            touch $out/share/fonts/truetype/Test.ttf
+          '')
+        ];
+      };
+      assertions =
+        { script, ... }:
+        [
+          (assertContains script "NW_STATS_FONTS_FAILED")
+          (assertContains script "is in use")
+          (assertContains script "$NW_FONT_FAIL failed")
+        ];
+    };
+
     defaults-explorer = mkTest {
       name = "defaults-explorer";
       config = {
