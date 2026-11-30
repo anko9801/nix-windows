@@ -180,12 +180,16 @@ let
       mkdir -p "$NW_LOG_DIR"
       NW_LOG="$NW_LOG_DIR/last-activation.log"
       NW_LOG_PID=""
+      # Keep the original stdout/stderr so the EXIT trap can restore them
+      exec 7>&1 8>&2
       exec > >(while IFS= read -r line; do
         printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$line"
       done | tee -a "$NW_LOG") 2>&1
       NW_LOG_PID=$!
-      # Ensure the logging process flushes before exit
-      trap 'flock -u 9; rm -f "$LOCK_FILE"; if [ -n "$NW_LOG_PID" ]; then wait "$NW_LOG_PID" 2>/dev/null; fi' EXIT
+      # Ensure the logging process flushes before exit. Restore the original
+      # stdout/stderr first: while this shell still holds the pipe to the
+      # logger, the logger never sees EOF and waiting on it deadlocks.
+      trap 'flock -u 9; rm -f "$LOCK_FILE"; exec 1>&7 2>&8 7>&- 8>&-; if [ -n "$NW_LOG_PID" ]; then wait "$NW_LOG_PID" 2>/dev/null || true; fi' EXIT
       echo "=== Activation started ==="
     fi
 
