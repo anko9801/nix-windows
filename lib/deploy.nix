@@ -220,18 +220,28 @@ let
           else
             NW_FONT_COUNT=0
             NW_FONT_SKIP=0
+            NW_FONT_FAIL=0
             while IFS= read -r -d "" font_file; do
               font_name="$(basename "$font_file")"
               if cmp -s "$font_file" "$FONTS_DIR/$font_name" 2>/dev/null; then
                 NW_FONT_SKIP=$((NW_FONT_SKIP + 1))
                 NW_STATS_FONTS_UNCHANGED=$((NW_STATS_FONTS_UNCHANGED + 1))
-              else
-                cp -f "$font_file" "$FONTS_DIR/" || { echo "  Warning: failed to install $font_name"; continue; }
+              elif cp -f "$font_file" "$FONTS_DIR/" 2>/dev/null; then
                 NW_FONT_COUNT=$((NW_FONT_COUNT + 1))
                 NW_STATS_FONTS_INSTALLED=$((NW_STATS_FONTS_INSTALLED + 1))
+              else
+                # Windows locks font files that a running app has loaded,
+                # so an existing font cannot be replaced until it is released.
+                if [ -e "$FONTS_DIR/$font_name" ]; then
+                  echo "  Warning: $font_name is in use; close apps using it (or sign out) and re-run"
+                else
+                  echo "  Warning: failed to install $font_name"
+                fi
+                NW_FONT_FAIL=$((NW_FONT_FAIL + 1))
+                NW_STATS_FONTS_FAILED=$((NW_STATS_FONTS_FAILED + 1))
               fi
             done < <(find "${pkg}/share/fonts" -type f \( -name '*.ttf' -o -name '*.otf' \) -print0)
-            echo "  ${pkg.name or "font"}: $NW_FONT_COUNT installed, $NW_FONT_SKIP unchanged"
+            echo "  ${pkg.name or "font"}: $NW_FONT_COUNT installed, $NW_FONT_SKIP unchanged, $NW_FONT_FAIL failed"
           fi
         fi
       '';
