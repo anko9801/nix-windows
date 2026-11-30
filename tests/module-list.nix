@@ -2,10 +2,18 @@
 # Kept in sync with flake.nix moduleSet
 [
   ../modules/activation.nix
+  ../modules/admin.nix
   ../modules/assertions.nix
   ../modules/base.nix
   ../modules/checks.nix
   ../modules/defaults.nix
+  ../modules/startup.nix
+  ../modules/refresh.nix
+  ../modules/privacy.nix
+  ../modules/keyboard.nix
+  ../modules/features.nix
+  ../modules/developer.nix
+  ../modules/defaults-shell.nix
   ../modules/environment.nix
   ../modules/registry.nix
   ../modules/services.nix

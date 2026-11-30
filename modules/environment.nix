@@ -55,6 +55,35 @@ let
     lib.optional hasVars setVarCommands ++ lib.optional hasPath pathScript ++ [ broadcastChange ]
   );
 
+  # State: one managed variable name / PATH entry per line
+  varsStateFile = builtins.toFile "nw-env-variables" (
+    lib.concatMapStrings (n: "${n}\n") (lib.attrNames variables)
+  );
+  pathStateFile = builtins.toFile "nw-env-path" (lib.concatMapStrings (p: "${p}\n") userPath);
+
+  # $args[0]: stale variable names, $args[1]: stale PATH entries (one per line)
+  removeStaleScript = ''
+    foreach ($name in Get-Content -LiteralPath $args[0] -Encoding UTF8) {
+      if ($name -and $null -ne [Environment]::GetEnvironmentVariable($name, 'User')) {
+        [Environment]::SetEnvironmentVariable($name, $null, 'User')
+        Write-Host "  removed stale variable: $name"
+      }
+    }
+    $stalePath = @(Get-Content -LiteralPath $args[1] -Encoding UTF8 | Where-Object { $_ })
+    if ($stalePath.Count -gt 0) {
+      $current = [Environment]::GetEnvironmentVariable('Path', 'User')
+      if ($current) {
+        $kept = @($current -split ';' | Where-Object { $_ -and ($stalePath -inotcontains $_) })
+        $removed = @($current -split ';' | Where-Object { $_ -and ($stalePath -icontains $_) })
+        if ($removed.Count -gt 0) {
+          [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')
+          foreach ($r in $removed) { Write-Host "  removed stale PATH entry: $r" }
+        }
+      }
+    }
+    ${broadcastChange}
+  '';
+
   varCount = toString (builtins.length (lib.attrNames variables));
   pathCount = toString (builtins.length userPath);
 
@@ -107,10 +136,44 @@ in
       message = "environment.variables: invalid name '${name}' (must match [A-Za-z_][A-Za-z0-9_]*)";
     }) invalidNames;
 
-  config.system.activationScripts.environment = lib.mkIf (hasVars || hasPath) (
-    dag.entryAfter [ "registry" ] ''
+  # Always present so that variables/PATH entries removed from the
+  # configuration are cleaned up, even when nothing is declared any more.
+  config.system.activationScripts.environment = dag.entryAfter [ "registry" ] (
+    lib.optionalString (hasVars || hasPath) ''
       echo "[environment] Setting ${summary}..."
       ${deploy.mkPowerShellExec psScript}
+    ''
+    + ''
+      NW_ENV_VARS_STATE="$NW_STATE_DIR/env-variables"
+      NW_ENV_PATH_STATE="$NW_STATE_DIR/env-path"
+      NW_ENV_STALE_VARS="$(mktemp "$WIN_TEMP/nw-env-vars-XXXXXX.txt")"
+      NW_ENV_STALE_PATH="$(mktemp "$WIN_TEMP/nw-env-path-XXXXXX.txt")"
+      if [ -f "$NW_ENV_VARS_STATE" ]; then
+        grep -vixF -f "${varsStateFile}" "$NW_ENV_VARS_STATE" > "$NW_ENV_STALE_VARS" || true
+      fi
+      if [ -f "$NW_ENV_PATH_STATE" ]; then
+        grep -vixF -f "${pathStateFile}" "$NW_ENV_PATH_STATE" > "$NW_ENV_STALE_PATH" || true
+      fi
+      if [ -s "$NW_ENV_STALE_VARS" ] || [ -s "$NW_ENV_STALE_PATH" ]; then
+        if [ "$DRY_RUN" = "1" ]; then
+          sed 's/^/  [dry-run] would remove stale variable: /' "$NW_ENV_STALE_VARS"
+          sed 's/^/  [dry-run] would remove stale PATH entry: /' "$NW_ENV_STALE_PATH"
+        else
+          echo "[environment] Removing stale entries..."
+          NW_PS_STALE="$(mktemp "$WIN_TEMP/nw-XXXXXX.ps1")"
+          cat > "$NW_PS_STALE" << '__NW_PS_SCRIPT__'
+      ${removeStaleScript}
+      __NW_PS_SCRIPT__
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(wslpath -w "$NW_PS_STALE")" \
+            "$(wslpath -w "$NW_ENV_STALE_VARS")" "$(wslpath -w "$NW_ENV_STALE_PATH")"
+          rm -f "$NW_PS_STALE"
+        fi
+      fi
+      rm -f "$NW_ENV_STALE_VARS" "$NW_ENV_STALE_PATH"
+      if [ "$DRY_RUN" != "1" ]; then
+        cp -f "${varsStateFile}" "$NW_ENV_VARS_STATE"
+        cp -f "${pathStateFile}" "$NW_ENV_PATH_STATE"
+      fi
     ''
   );
 }

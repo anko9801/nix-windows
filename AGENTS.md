@@ -10,7 +10,7 @@ mkNixWindows { pkgs, modules }
   → produces activation script (bash, runs from WSL)
 ```
 
-Scope: configuration files and fonts only. Package management is out of scope — use `winget configure` (DSC) directly.
+Scope: files, fonts, registry-backed settings, environment, and elevated system configuration (via admin scripts). Package management goes through `winget configure` (DSC).
 
 Core files:
 - `lib/mk-nix-windows.nix` — evaluator entry point (evalModules + assertion checks + writeShellScriptBin)
@@ -18,6 +18,24 @@ Core files:
 - `lib/deploy.nix` — path resolution and deployment script generators
 - `modules/assertions.nix` — assertion/warning option declarations (mirrors NixOS/HM)
 - `modules/base.nix` — core option declarations (`windows.username`, `windows.file`, `windows.fonts`) + duplicate target assertion
+- `modules/admin.nix` — `windows.adminScripts.<name>`: elevated PowerShell bodies → `admin-<name>.ps1`, hash-gated, run with `--elevate`
+- `modules/refresh.nix` — `system.refresh.*`: live-apply PowerShell (SPI, broadcasts) and Explorer-restart / sign-out / reboot detection
+- `lib/settings.nix` — table-driven registry settings (`{ loc, path, name, kind, refresh }` rows → typed options + registry tree)
+- `docs/research/windows-configuration-surfaces.md` — researched registry keys/commands per Windows setting, with confidence tags
+
+## Activation invariants
+
+- **DAG**: sort the full DAG, then drop empty entries. `writeBoundary` is empty but carries "checks before writes" (regression test `checks-before-writes`).
+- **State** lives in `$NW_STATE_DIR` (`~/.config/nix-windows/state`): managed HKCU values, env vars, PATH entries, fonts, admin-script stamps, refresh fingerprints. Cleanup removes only what nix-windows itself recorded.
+- **Elevation**: never write HKLM or `HKCU\Software\Policies` during activation; route through `windows.adminScripts` (the registry module does this automatically).
+- **HKCU registry writes are non-fatal** (warn and continue); admin scripts are strict.
+- **winget cleanup** reads Ids from `winget export` JSON and refuses to run with zero declared packages.
+
+## Adding a registry-backed setting
+
+Add a row to the relevant table (`modules/defaults-shell.nix`, `privacy.nix`, `developer.nix`):
+`{ loc = [ "taskbar" "showSeconds" ]; path = "HKCU\\..."; name = "Value"; kind = "bool"; refresh = "explorer"; description = "..."; }`.
+Check the key in `docs/research/` first; prefer keys tagged `[doc]` or `[local]`.
 
 ## Module patterns (following Home Manager)
 

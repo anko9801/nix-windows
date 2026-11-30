@@ -445,21 +445,38 @@ in
           idListStr = lib.concatStringsSep "," (map deploy.escapePowerShell declaredIds);
         in
         {
-          system.activationScripts.winget-cleanup = dag.entryAfter [ "winget" ] ''
-            echo "[winget] Cleaning up undeclared packages..."
-            ${deploy.mkPowerShellExec ''
-              $declaredIds = @('${idListStr}' -split ',')
-              $installed = winget list --accept-source-agreements 2>$null |
-                Select-String -Pattern '^\S' |
-                ForEach-Object { ($_ -split '\s{2,}')[0] }
-              foreach ($pkg in $installed) {
-                if ($pkg -and $declaredIds -inotcontains $pkg -and $pkg -ne 'Name') {
-                  Write-Host "  Removing undeclared: $pkg"
-                  winget uninstall --id $pkg --silent --accept-source-agreements 2>$null
-                }
-              }
-            ''}
-          '';
+          system.activationScripts.winget-cleanup = dag.entryAfter [ "winget" ] (
+            if declaredIds == [ ] then
+              ''
+                echo "[winget] Skipping cleanup: no packages declared (refusing to remove everything)"
+              ''
+            else
+              ''
+                echo "[winget] Cleaning up undeclared packages..."
+                ${deploy.mkPowerShellExec ''
+                  $declaredIds = @('${idListStr}' -split ',')
+                  # `winget list` prints a localized, column-aligned table whose first
+                  # column is the display Name, not the Id. Use the JSON export instead,
+                  # which carries real PackageIdentifiers (and only packages from a
+                  # known source, so ARP-only entries are never touched).
+                  $exportFile = Join-Path $env:TEMP ("nw-winget-export-" + [guid]::NewGuid() + ".json")
+                  winget export -o $exportFile --accept-source-agreements --disable-interactivity *> $null
+                  if (-not (Test-Path $exportFile)) {
+                    Write-Error "winget export failed; skipping cleanup"
+                    exit 1
+                  }
+                  $export = Get-Content -Raw $exportFile | ConvertFrom-Json
+                  Remove-Item $exportFile -Force
+                  $installed = @($export.Sources | ForEach-Object { $_.Packages } | ForEach-Object { $_.PackageIdentifier })
+                  foreach ($id in $installed) {
+                    if ($id -and $declaredIds -inotcontains $id) {
+                      Write-Host "  Removing undeclared: $id"
+                      winget uninstall --id $id --exact --silent --accept-source-agreements --disable-interactivity
+                    }
+                  }
+                ''}
+              ''
+          );
         }
       ))
     ]

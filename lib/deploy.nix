@@ -194,70 +194,118 @@ let
     fi
   '';
 
-  # Generate font installation script
+  # Generate font installation script.
+  # Managed font file names are recorded in $NW_STATE_DIR/fonts so fonts removed
+  # from the configuration are deleted (file + registration) on the next run.
+  # Always emitted (even with no fonts) so that cleanup still happens.
   mkFontDeployScript =
     fontPackages:
     let
       count = toString (builtins.length fontPackages);
-      # Register all fonts in the user registry so Windows recognizes them
-      registerFontsScript = ''
-        echo "  Registering fonts in registry..."
-        ${mkPowerShellExec ''
-          $fontsKey = 'HKCU:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'
-          if (-not (Test-Path $fontsKey)) {
-            New-Item -Path $fontsKey -Force | Out-Null
+      # $args[0]: managed font file names to register
+      # $args[1]: font file names that were just removed, to unregister
+      fontRegistryScript = ''
+        $fontsKey = 'HKCU:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'
+        if (-not (Test-Path $fontsKey)) {
+          New-Item -Path $fontsKey -Force | Out-Null
+        }
+        $fontsDir = $env:LOCALAPPDATA + '\Microsoft\Windows\Fonts'
+        foreach ($name in Get-Content -LiteralPath $args[0] -Encoding UTF8) {
+          $path = Join-Path $fontsDir $name
+          if ($name -and (Test-Path -LiteralPath $path)) {
+            Set-ItemProperty -Path $fontsKey -Name $name -Value $path -Force
           }
-          $fontsDir = $env:LOCALAPPDATA + '\Microsoft\Windows\Fonts'
-          Get-ChildItem -Path $fontsDir -Include *.ttf,*.otf -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-            Set-ItemProperty -Path $fontsKey -Name $_.Name -Value $_.FullName -Force
+        }
+        foreach ($name in Get-Content -LiteralPath $args[1] -Encoding UTF8) {
+          if ($name -and $null -ne (Get-ItemProperty -Path $fontsKey -Name $name -ErrorAction SilentlyContinue)) {
+            Remove-ItemProperty -Path $fontsKey -Name $name
           }
-        ''}
+        }
       '';
       deployFont = pkg: ''
         if [ -d "${pkg}/share/fonts" ]; then
           if [ "$DRY_RUN" = "1" ]; then
             echo "  [dry-run] would install: ${pkg.name or "font"}"
-          else
-            NW_FONT_COUNT=0
-            NW_FONT_SKIP=0
-            NW_FONT_FAIL=0
-            while IFS= read -r -d "" font_file; do
-              font_name="$(basename "$font_file")"
-              if cmp -s "$font_file" "$FONTS_DIR/$font_name" 2>/dev/null; then
-                NW_FONT_SKIP=$((NW_FONT_SKIP + 1))
-                NW_STATS_FONTS_UNCHANGED=$((NW_STATS_FONTS_UNCHANGED + 1))
-              elif cp -f "$font_file" "$FONTS_DIR/" 2>/dev/null; then
-                NW_FONT_COUNT=$((NW_FONT_COUNT + 1))
-                NW_STATS_FONTS_INSTALLED=$((NW_STATS_FONTS_INSTALLED + 1))
+          fi
+          NW_FONT_COUNT=0
+          NW_FONT_SKIP=0
+          NW_FONT_FAIL=0
+          while IFS= read -r -d "" font_file; do
+            font_name="$(basename "$font_file")"
+            echo "$font_name" >> "$NW_FONTS_NEW"
+            if [ "$DRY_RUN" = "1" ]; then
+              continue
+            fi
+            if cmp -s "$font_file" "$FONTS_DIR/$font_name" 2>/dev/null; then
+              NW_FONT_SKIP=$((NW_FONT_SKIP + 1))
+              NW_STATS_FONTS_UNCHANGED=$((NW_STATS_FONTS_UNCHANGED + 1))
+            elif cp -f "$font_file" "$FONTS_DIR/" 2>/dev/null; then
+              NW_FONT_COUNT=$((NW_FONT_COUNT + 1))
+              NW_STATS_FONTS_INSTALLED=$((NW_STATS_FONTS_INSTALLED + 1))
+            else
+              # Windows locks font files that a running app has loaded,
+              # so an existing font cannot be replaced until it is released.
+              if [ -e "$FONTS_DIR/$font_name" ]; then
+                echo "  Warning: $font_name is in use; close apps using it (or sign out) and re-run"
               else
-                # Windows locks font files that a running app has loaded,
-                # so an existing font cannot be replaced until it is released.
-                if [ -e "$FONTS_DIR/$font_name" ]; then
-                  echo "  Warning: $font_name is in use; close apps using it (or sign out) and re-run"
-                else
-                  echo "  Warning: failed to install $font_name"
-                fi
-                NW_FONT_FAIL=$((NW_FONT_FAIL + 1))
-                NW_STATS_FONTS_FAILED=$((NW_STATS_FONTS_FAILED + 1))
+                echo "  Warning: failed to install $font_name"
               fi
-            done < <(find "${pkg}/share/fonts" -type f \( -name '*.ttf' -o -name '*.otf' \) -print0)
+              NW_FONT_FAIL=$((NW_FONT_FAIL + 1))
+              NW_STATS_FONTS_FAILED=$((NW_STATS_FONTS_FAILED + 1))
+            fi
+          done < <(find "${pkg}/share/fonts" -type f \( -name '*.ttf' -o -name '*.otf' \) -print0)
+          if [ "$DRY_RUN" != "1" ]; then
             echo "  ${pkg.name or "font"}: $NW_FONT_COUNT installed, $NW_FONT_SKIP unchanged, $NW_FONT_FAIL failed"
           fi
         fi
       '';
     in
-    if fontPackages == [ ] then
-      ""
-    else
-      ''
-        echo "[fonts] Installing ${count} font package(s)..."
-        FONTS_DIR="$WIN_LOCALAPPDATA/Microsoft/Windows/Fonts"
-        if [ "$DRY_RUN" != "1" ]; then
-          mkdir -p "$FONTS_DIR"
-        fi
-        ${lib.concatMapStringsSep "" deployFont fontPackages}
-        ${registerFontsScript}
-      '';
+    ''
+      ${lib.optionalString (
+        fontPackages != [ ]
+      ) ''echo "[fonts] Installing ${count} font package(s)..."''}
+      FONTS_DIR="$WIN_LOCALAPPDATA/Microsoft/Windows/Fonts"
+      NW_FONTS_STATE="$NW_STATE_DIR/fonts"
+      NW_FONTS_NEW="$(mktemp "$WIN_TEMP/nw-fonts-new-XXXXXX.txt")"
+      NW_FONTS_STALE="$(mktemp "$WIN_TEMP/nw-fonts-stale-XXXXXX.txt")"
+      NW_FONTS_REMOVED="$(mktemp "$WIN_TEMP/nw-fonts-removed-XXXXXX.txt")"
+      if [ "$DRY_RUN" != "1" ]; then
+        mkdir -p "$FONTS_DIR"
+      fi
+      ${lib.concatMapStringsSep "" deployFont fontPackages}
+      if [ -f "$NW_FONTS_STATE" ]; then
+        grep -vxF -f "$NW_FONTS_NEW" "$NW_FONTS_STATE" > "$NW_FONTS_STALE" || true
+      fi
+      if [ -s "$NW_FONTS_STALE" ]; then
+        while IFS= read -r font_name; do
+          [ -n "$font_name" ] || continue
+          if [ "$DRY_RUN" = "1" ]; then
+            echo "  [dry-run] would remove stale font: $font_name"
+          elif rm -f "$FONTS_DIR/$font_name" 2>/dev/null; then
+            echo "  removed stale font: $font_name"
+            echo "$font_name" >> "$NW_FONTS_REMOVED"
+            NW_STATS_FONTS_REMOVED=$((NW_STATS_FONTS_REMOVED + 1))
+          else
+            echo "  Warning: stale font $font_name is in use; it will be removed on a later run"
+            echo "$font_name" >> "$NW_FONTS_NEW"
+          fi
+        done < "$NW_FONTS_STALE"
+      fi
+      if [ "$DRY_RUN" != "1" ] && { [ -s "$NW_FONTS_NEW" ] || [ -s "$NW_FONTS_REMOVED" ]; }; then
+        echo "  Updating font registrations..."
+        NW_PS_FONTS="$(mktemp "$WIN_TEMP/nw-XXXXXX.ps1")"
+        cat > "$NW_PS_FONTS" << '__NW_PS_SCRIPT__'
+      ${fontRegistryScript}
+      __NW_PS_SCRIPT__
+        powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(wslpath -w "$NW_PS_FONTS")" \
+          "$(wslpath -w "$NW_FONTS_NEW")" "$(wslpath -w "$NW_FONTS_REMOVED")"
+        rm -f "$NW_PS_FONTS"
+      fi
+      if [ "$DRY_RUN" != "1" ]; then
+        sort -u "$NW_FONTS_NEW" > "$NW_FONTS_STATE"
+      fi
+      rm -f "$NW_FONTS_NEW" "$NW_FONTS_STALE" "$NW_FONTS_REMOVED"
+    '';
 
   # Execute a PowerShell script from WSL via a temp file.
   # Requires WIN_TEMP to be set by the activation script preamble.

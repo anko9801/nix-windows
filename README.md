@@ -50,8 +50,10 @@ Built on `lib.evalModules`, the same module system as NixOS and Home Manager.
 ```
 
 ```bash
-nix run .#windows               # activate
-nix run .#windows -- --dry-run  # preview changes
+nix run .#windows                   # activate
+nix run .#windows -- --dry-run      # preview changes
+nix run .#windows -- --elevate      # also run changed admin scripts (UAC prompt)
+nix run .#windows -- --list-generations
 ```
 
 ## What You Can Configure
@@ -65,16 +67,72 @@ Typed configuration modules for shells, editors, terminals, window managers, key
 `system.defaults` provides typed options for common Windows settings — explorer, taskbar, appearance, input — that map to registry entries automatically. For anything beyond defaults, `system.registry` gives direct HKCU/HKLM access.
 
 ```nix
-system.defaults.appearance.appsTheme = "dark";
-system.defaults.taskbar.alignment = 0;        # left-aligned
-system.defaults.explorer.launchTo = 1;        # This PC
+system.defaults = {
+  appearance.appsTheme = "dark";
+  taskbar = { alignment = 0; showSeconds = true; combineButtons = "never"; };
+  start = { showRecommendations = false; layout = "morePins"; };
+  explorer = {
+    launchTo = 1;                       # This PC
+    classicContextMenu = true;          # no "Show more options"
+    compactView = true;
+    navigationPane = { home = false; gallery = false; };
+  };
+  multitasking = { snapBar = false; altTabBrowserTabs = "none"; };
+  clipboard.history = true;
+  input = { keyboardRepeatRate = 31; mouseAcceleration = false; };  # applied live
+  privacy = {
+    advertisingId = false;
+    suggestions = false;
+    silentAppInstalls = false;
+    appPermissions.location = "deny";
+  };
+  restartExplorer = "ifNeeded";         # restart Explorer when a shell setting changed
+};
 
-system.registry.HKCU.Software.MyApp.Setting = "value";
+system.developer = {
+  developerMode = true;
+  longPaths = true;
+  sudo = "inline";
+  defaultTerminal = "windowsTerminal";
+};
+
+system.keyboard.remap.CapsLock = "LeftCtrl";   # Scancode Map, after reboot
+
+system.registry.HKCU.Software.MyApp = {
+  Setting = "value";
+  OldValue = null;                      # delete a value
+  Obsolete = { _delete = true; };       # delete a whole key
+};
 ```
 
-### Services, Tasks & Environment
+Values you stop declaring are cleaned up on the next activation: nix-windows
+records which HKCU values, environment variables, PATH entries and fonts it
+set, and removes only those (never anything it did not set). HKCU writes that
+Windows refuses (for example values protected by UCPD) produce a warning
+instead of aborting. Settings that only apply after Explorer restarts, sign-out
+or reboot are reported when they change.
 
-Manage Windows services, scheduled tasks, and user environment variables declaratively. Admin-level operations generate separate PowerShell scripts that require elevation.
+### Elevated settings
+
+HKLM values, `HKCU\Software\Policies`, services, scheduled tasks and Windows
+features need administrator rights. They are collected into
+`~/.config/nix-windows/admin-*.ps1`; activation lists the ones that changed,
+and `--elevate` runs them through a UAC prompt. Your own elevated snippets go
+into `windows.adminScripts.<name>`.
+
+```nix
+windows.optionalFeatures = { VirtualMachinePlatform = true; SMB1Protocol = false; };
+windows.capabilities."OpenSSH.Server~~~~0.0.1.0" = true;
+```
+
+### Startup Apps, Services, Tasks & Environment
+
+Manage startup apps, Windows services, scheduled tasks, and user environment variables declaratively.
+
+```nix
+windows.startup.Flow.command = ''"%LOCALAPPDATA%\FlowLauncher\Flow.Launcher.exe"'';
+windows.startup.OneDriveSetup = { command = "OneDriveSetup.exe"; enable = false; };
+```
 
 ```nix
 system.services."ServiceName".startupType = "Manual";
