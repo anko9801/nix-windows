@@ -534,6 +534,10 @@ in
         [
           (assertContains script "wsl --shutdown")
           (assertContains script "/etc/wsl.conf differs")
+          # Compared after normalization, not byte-for-byte (formatting-only
+          # differences used to trigger the notice on every activation)
+          (assertContains script "nw_wsl_conf_normalize /etc/wsl.conf")
+          (assertNotContains script "! cmp -s \"$WIN_USERPROFILE/.config/wsl/wsl.conf\" /etc/wsl.conf")
         ];
     };
 
