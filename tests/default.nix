@@ -187,6 +187,27 @@ in
         ];
     };
 
+    # The EXIT trap must hand stdout/stderr back before waiting on the logger,
+    # otherwise the logger never sees EOF and activation hangs after finishing.
+    logging-exit-no-deadlock = mkTest {
+      name = "logging-exit-no-deadlock";
+      config = { };
+      assertions =
+        { result, ... }:
+        let
+          wrapper = result.drvAttrs.text or "";
+          restoreIdx = indexOf "exec 1>&7 2>&8" wrapper;
+          waitIdx = indexOf "wait \"$NW_LOG_PID\"" wrapper;
+        in
+        [
+          (assertContains wrapper "exec 7>&1 8>&2")
+          {
+            ok = restoreIdx >= 0 && waitIdx >= 0 && restoreIdx < waitIdx;
+            msg = "EXIT trap should restore stdout/stderr before waiting on the logger";
+          }
+        ];
+    };
+
     defaults-explorer = mkTest {
       name = "defaults-explorer";
       config = {
